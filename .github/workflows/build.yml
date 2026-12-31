@@ -1,0 +1,370 @@
+name: Build app
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version number, higher each time (1.0.0, 1.0.1 ...)"
+        required: true
+        default: "1.0.0"
+      notes:
+        description: "What changed (short)"
+        required: false
+        default: ""
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      V: ${{ inputs.version }}
+      NOTES: ${{ inputs.notes }}
+      REPO: ${{ github.repository }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - name: Check version
+        run: echo "$V" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'
+      - name: Prepare web files
+        run: |
+          mkdir www
+          cp index.html capacitor-bridge.js app-config.js www/
+          sed -i "s/version: \"[^\"]*\"/version: \"$V\"/" www/app-config.js
+          sed -i "s#updateUrl: \"[^\"]*\"#updateUrl: \"https://github.com/$REPO/releases/latest/download/version.json\"#" www/app-config.js
+          cat www/app-config.js
+      - name: Install and add Android
+        run: |
+          npm install
+          npx cap add android
+      - name: Set APK version
+        run: |
+          IFS=. read -r A B C <<< "$V"
+          CODE=$((10#$A*10000 + 10#$B*100 + 10#$C))
+          sed -i -E "s/versionCode [0-9]+/versionCode $CODE/; s/versionName \"[^\"]*\"/versionName \"$V\"/" android/app/build.gradle
+          grep -q "versionCode $CODE" android/app/build.gradle
+          grep -q "versionName \"$V\"" android/app/build.gradle
+      - name: Icon
+        run: |
+          pip install pillow
+          python3 - <<'PY'
+          from PIL import Image
+          import os
+          im = Image.open('icon.png').convert('RGBA')
+          res = 'android/app/src/main/res'
+          for d, (l, f) in {'mdpi':(48,108),'hdpi':(72,162),'xhdpi':(96,216),'xxhdpi':(144,324),'xxxhdpi':(192,432)}.items():
+              p = f'{res}/mipmap-{d}'; os.makedirs(p, exist_ok=True)
+              ic = im.resize((l, l), Image.LANCZOS)
+              ic.save(f'{p}/ic_launcher.png'); ic.save(f'{p}/ic_launcher_round.png')
+              c = Image.new('RGBA', (f, f), (0,0,0,0)); s = int(f*0.72)
+              c.alpha_composite(im.resize((s, s), Image.LANCZOS), ((f-s)//2, (f-s)//2))
+              c.save(f'{p}/ic_launcher_foreground.png')
+          open(f'{res}/values/ic_launcher_background.xml', 'w').write('<?xml version="1.0" encoding="utf-8"?>\n<resources><color name="ic_launcher_background">#0F2347</color></resources>\n')
+          PY
+      - name: Fix Android 35 library requirement
+        run: |
+          sed -i 's/compileSdkVersion = 34/compileSdkVersion = 35/' android/variables.gradle
+          sed -i 's/minSdkVersion = 22/minSdkVersion = 23/' android/variables.gradle
+          echo "android.suppressUnsupportedCompileSdk=35" >> android/gradle.properties
+          cat >> android/app/build.gradle <<'EOF'
+
+          configurations.all {
+              resolutionStrategy {
+                  force 'androidx.work:work-runtime:2.9.1'
+              }
+          }
+          dependencies {
+              constraints {
+                  implementation('androidx.work:work-runtime') {
+                      version { strictly '2.9.1' }
+                  }
+              }
+          }
+          EOF
+          grep -n "SdkVersion" android/variables.gradle
+          tail -n 16 android/app/build.gradle
+      - name: Sync
+        run: npx cap sync android
+      - name: WhatsApp call plugin
+        run: |
+          D=android/app/src/main/java/com/app/siva_phone_manager
+          cat > $D/WaCallPlugin.java <<'EOF'
+          package com.app.siva_phone_manager;
+
+          import android.Manifest;
+          import android.app.Activity;
+          import android.provider.ContactsContract.CommonDataKinds.Phone;
+          import androidx.activity.result.ActivityResult;
+          import android.content.Intent;
+          import android.database.Cursor;
+          import android.net.Uri;
+          import android.provider.ContactsContract.Data;
+          import com.getcapacitor.*;
+          import com.getcapacitor.annotation.*;
+
+          @CapacitorPlugin(name = "WaCall", permissions = { @Permission(alias = "contacts", strings = { Manifest.permission.READ_CONTACTS, Manifest.permission.CALL_PHONE }) })
+          public class WaCallPlugin extends Plugin {
+              @PluginMethod
+              public void pick(PluginCall c) {
+                  startActivityForResult(c, new Intent(Intent.ACTION_PICK, Phone.CONTENT_URI), "picked");
+              }
+
+              @ActivityCallback
+              private void picked(PluginCall c, ActivityResult r) {
+                  if (c == null) return;
+                  if (r.getResultCode() != Activity.RESULT_OK || r.getData() == null) {
+                      c.reject("cancelled");
+                      return;
+                  }
+                  try (Cursor q = getContext().getContentResolver().query(r.getData().getData(), new String[] { Phone.DISPLAY_NAME, Phone.NUMBER }, null, null, null)) {
+                      if (q == null || !q.moveToFirst()) {
+                          c.reject("Could not read this contact.");
+                          return;
+                      }
+                      JSObject o = new JSObject();
+                      o.put("name", q.getString(0));
+                      o.put("phone", q.getString(1));
+                      c.resolve(o);
+                  } catch (Exception e) {
+                      c.reject("Could not read this contact.");
+                  }
+              }
+
+              @PluginMethod
+              public void call(PluginCall c) {
+                  if (getPermissionState("contacts") != PermissionState.GRANTED) requestPermissionForAlias("contacts", c, "done");
+                  else dial(c);
+              }
+
+              @PermissionCallback
+              private void done(PluginCall c) {
+                  if (getPermissionState("contacts") == PermissionState.GRANTED) dial(c);
+                  else c.reject("Allow Contacts and Phone for this app in phone Settings.");
+              }
+
+              private void dial(PluginCall c) {
+                  String num = c.getString("phone", "");
+                  if (num.length() > 10) num = num.substring(num.length() - 10);
+                  String[][] apps = { { "com.whatsapp", "vnd.android.cursor.item/vnd.com.whatsapp.voip.call" }, { "com.whatsapp.w4b", "vnd.android.cursor.item/vnd.com.whatsapp.w4b.voip.call" } };
+                  String why = null;
+                  try {
+                      for (String[] a : apps) {
+                          try (Cursor q = getContext().getContentResolver().query(Data.CONTENT_URI, new String[] { Data._ID, Data.DATA1, Data.DATA3 }, Data.MIMETYPE + "=?", new String[] { a[1] }, null)) {
+                              while (q != null && q.moveToNext()) {
+                                  String jid = String.valueOf(q.getString(1)).split("@")[0];
+                                  String label = String.valueOf(q.getString(2)).replaceAll("\\D", "");
+                                  if (!jid.endsWith(num) && !label.endsWith(num)) continue;
+                                  Intent i = new Intent(Intent.ACTION_VIEW);
+                                  i.setDataAndType(Uri.withAppendedPath(Data.CONTENT_URI, q.getString(0)), a[1]);
+                                  i.setPackage(a[0]);
+                                  try {
+                                  getActivity().startActivityForResult(i, 7001);
+                              } catch (Exception first) {
+                                  i.setPackage(null);
+                                  try {
+                                      getActivity().startActivityForResult(i, 7001);
+                                  } catch (Exception second) {
+                                      why = second.toString();
+                                      continue;
+                                  }
+                              }
+                                  c.resolve();
+                                  return;
+                              }
+                          }
+                      }
+                      c.reject(why != null ? "Call error: " + why : "Not found. Check this contact is on WhatsApp, open WhatsApp once, then try again.");
+                  } catch (Exception e) {
+                      c.reject("Call error: " + e.toString());
+                  }
+              }
+          }
+          EOF
+          cat > $D/MainActivity.java <<'EOF'
+          package com.app.siva_phone_manager;
+
+          import android.os.Bundle;
+          import com.getcapacitor.BridgeActivity;
+
+          public class MainActivity extends BridgeActivity {
+              @Override
+              public void onCreate(Bundle b) {
+                  registerPlugin(WaCallPlugin.class);
+                  registerPlugin(TonePlugin.class);
+                  super.onCreate(b);
+              }
+          }
+          EOF
+          sed -i 's#</manifest>#    <uses-permission android:name="android.permission.CAMERA" />\n    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />\n    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />\n</manifest>#' android/app/src/main/AndroidManifest.xml
+      - name: Special ringtone
+        run: |
+          D=android/app/src/main/java/com/app/siva_phone_manager
+          cat > $D/TonePlugin.java <<'EOF'
+          package com.app.siva_phone_manager;
+
+          import android.app.Activity;
+          import android.content.ComponentName;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.media.Ringtone;
+          import android.media.RingtoneManager;
+          import android.net.Uri;
+          import android.provider.Settings;
+          import androidx.activity.result.ActivityResult;
+          import com.getcapacitor.*;
+          import com.getcapacitor.annotation.*;
+
+          @CapacitorPlugin(name = "Tone")
+          public class TonePlugin extends Plugin {
+              @PluginMethod
+              public void pick(PluginCall c) {
+                  Intent i = new Intent(RingtoneManager.ACTION_RINGTONE_PICKER);
+                  i.putExtra(RingtoneManager.EXTRA_RINGTONE_TYPE, RingtoneManager.TYPE_ALL);
+                  i.putExtra(RingtoneManager.EXTRA_RINGTONE_SHOW_SILENT, false);
+                  startActivityForResult(c, i, "picked");
+              }
+
+              @ActivityCallback
+              private void picked(PluginCall c, ActivityResult r) {
+                  if (c == null) return;
+                  Uri u = r.getResultCode() == Activity.RESULT_OK && r.getData() != null ? (Uri) r.getData().getParcelableExtra(RingtoneManager.EXTRA_RINGTONE_PICKED_URI) : null;
+                  if (u == null) { c.reject("cancelled"); return; }
+                  Ringtone t = RingtoneManager.getRingtone(getContext(), u);
+                  JSObject o = new JSObject();
+                  o.put("uri", u.toString());
+                  o.put("title", t == null ? "Ringtone" : t.getTitle(getContext()));
+                  c.resolve(o);
+              }
+
+              @PluginMethod
+              public void set(PluginCall c) {
+                  getContext().getSharedPreferences("tones", Context.MODE_PRIVATE).edit().putString("list", c.getString("list", "[]")).apply();
+                  c.resolve();
+              }
+
+              @PluginMethod
+              public void status(PluginCall c) {
+                  String on = Settings.Secure.getString(getContext().getContentResolver(), "enabled_notification_listeners");
+                  JSObject o = new JSObject();
+                  o.put("on", on != null && on.contains(new ComponentName(getContext(), ToneService.class).flattenToString()));
+                  c.resolve(o);
+              }
+
+              @PluginMethod
+              public void access(PluginCall c) {
+                  getActivity().startActivity(new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS));
+                  c.resolve();
+              }
+          }
+          EOF
+          cat > $D/ToneService.java <<'EOF'
+          package com.app.siva_phone_manager;
+
+          import android.app.Notification;
+          import android.content.Context;
+          import android.media.AudioManager;
+          import android.media.Ringtone;
+          import android.media.RingtoneManager;
+          import android.net.Uri;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.os.SystemClock;
+          import android.service.notification.NotificationListenerService;
+          import android.service.notification.StatusBarNotification;
+          import org.json.JSONArray;
+          import org.json.JSONObject;
+
+          public class ToneService extends NotificationListenerService {
+              private Ringtone tone;
+              private String key;
+              private long last;
+              private final Handler h = new Handler(Looper.getMainLooper());
+              private final Runnable stop = () -> { if (tone != null) tone.stop(); tone = null; key = null; };
+
+              @Override
+              public void onNotificationPosted(StatusBarNotification s) {
+                  String p = s.getPackageName();
+                  if (!p.equals("com.whatsapp") && !p.equals("com.whatsapp.w4b")) return;
+                  Notification n = s.getNotification();
+                  if ((n.flags & Notification.FLAG_GROUP_SUMMARY) != 0) return;
+                  boolean ring = n.fullScreenIntent != null;
+                  if (!ring && s.getKey().equals(key)) stop.run();
+                  if (!ring && (n.flags & Notification.FLAG_ONGOING_EVENT) != 0) return;
+                  if (ring && s.getKey().equals(key)) return;
+                  CharSequence t = n.extras.getCharSequence(Notification.EXTRA_TITLE);
+                  AudioManager am = (AudioManager) getSystemService(AUDIO_SERVICE);
+                  if (t == null || am.getRingerMode() != AudioManager.RINGER_MODE_NORMAL) return;
+                  String title = t.toString().trim().toLowerCase();
+                  try {
+                      JSONArray a = new JSONArray(getSharedPreferences("tones", Context.MODE_PRIVATE).getString("list", "[]"));
+                      for (int i = 0; i < a.length(); i++) {
+                          JSONObject o = a.getJSONObject(i);
+                          String name = o.getString("n").trim().toLowerCase();
+                          if (!title.equals(name) && !title.startsWith(name + " (")) continue;
+                          if (!ring && SystemClock.elapsedRealtime() - last < 3000) return;
+                          stop.run();
+                          h.removeCallbacks(stop);
+                          tone = RingtoneManager.getRingtone(this, Uri.parse(o.getString("uri")));
+                          if (tone == null) return;
+                          key = s.getKey();
+                          last = SystemClock.elapsedRealtime();
+                          tone.play();
+                          h.postDelayed(stop, ring ? 30000 : 8000);
+                          return;
+                      }
+                  } catch (Exception e) {
+                      stop.run();
+                  }
+              }
+
+              @Override
+              public void onNotificationRemoved(StatusBarNotification s) {
+                  if (s.getKey().equals(key)) stop.run();
+              }
+          }
+          EOF
+          sed -i 's#</application>#<service android:name=".ToneService" android:exported="true" android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE"><intent-filter><action android:name="android.service.notification.NotificationListenerService" /></intent-filter></service></application>#' android/app/src/main/AndroidManifest.xml
+          grep -q ToneService android/app/src/main/AndroidManifest.xml
+      - name: Signing key (made once, then reused so every APK installs over the last one)
+        run: |
+          if [ ! -f debug.keystore ]; then
+            keytool -genkeypair -keystore debug.keystore -storepass android -keypass android -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+            git config user.name "github-actions"
+            git config user.email "actions@github.com"
+            git add debug.keystore
+            git commit -m "Add signing key"
+            git push
+          fi
+          mkdir -p ~/.android
+          cp debug.keystore ~/.android/debug.keystore
+          cat >> android/app/build.gradle <<'EOF'
+
+          android {
+              signingConfigs {
+                  debug {
+                      storeFile file('../../debug.keystore')
+                      storePassword 'android'
+                      keyAlias 'androiddebugkey'
+                      keyPassword 'android'
+                  }
+              }
+          }
+          EOF
+      - name: Build APK
+        run: |
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleDebug
+      - name: Make update files
+        run: |
+          cd www && zip -qr ../bundle.zip . && cd ..
+          node -e "require('fs').writeFileSync('version.json', JSON.stringify({version:process.env.V, url:'https://github.com/'+process.env.REPO+'/releases/latest/download/bundle.zip', notes:process.env.NOTES}, null, 2))"
+          cp android/app/build/outputs/apk/debug/app-debug.apk "${REPO#*/}.apk"
+          cp index.html "index-v$V.html"
+      - name: Publish release
+        run: gh release create "v$V" "${REPO#*/}.apk" bundle.zip version.json "index-v$V.html" --title "v$V" --notes "$NOTES"
